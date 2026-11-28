@@ -48,7 +48,7 @@ SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_EMAIL = os.environ.get("SMTP_EMAIL", "").strip()
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").strip()
-SMTP_FROM = os.environ.get("SMTP_FROM", "").strip() or SMTP_EMAIL
+SMTP_FROM = os.environ.get("SMTP_FROM", "").strip() or SMTP_EMAILl
 PLAYER_WIN_RATE = float(os.environ.get("PLAYER_WIN_RATE", "0.38"))
 
 client = AsyncIOMotorClient(mongo_url)
