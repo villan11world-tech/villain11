@@ -18,6 +18,7 @@ import logging
 import smtplib
 import math
 import asyncio
+import time
 import io
 import base64
 import random
@@ -414,18 +415,49 @@ async def get_win_rate(game: Optional[str] = None) -> float:
 # =========================================================
 LIVE_WAIT_SECONDS = 5
 LIVE_CRASH_PAUSE_SECONDS = 3
+LIVE_LOOP_LOCK_ID = "global-crash-round-loop"
+LIVE_LOOP_LEASE_SECONDS = 60
 
 
 async def live_round_loop():
-    """Runs forever in the background. One global round at a time."""
+    """Exactly one process owns the global round scheduler across all workers."""
+    owner = new_id()
+    owns_scheduler = False
     while True:
         try:
+            # Atomic lease acquisition. A duplicate-key upsert means another worker owns it.
+            if not owns_scheduler:
+                now = datetime.now(timezone.utc)
+                try:
+                    lock_result = await db.crash_live_loop_locks.update_one(
+                        {"_id": LIVE_LOOP_LOCK_ID, "$or": [
+                            {"lease_until": {"$lte": now}},
+                            {"owner": owner},
+                        ]},
+                        {"$set": {
+                            "owner": owner,
+                            "lease_until": now + timedelta(seconds=LIVE_LOOP_LEASE_SECONDS),
+                        }},
+                        upsert=True,
+                    )
+                    owns_scheduler = bool(lock_result.matched_count or lock_result.upserted_id)
+                except Exception:
+                    owns_scheduler = False
+                if not owns_scheduler:
+                    await asyncio.sleep(3)
+                    continue
+
+            # Renew before creating each round; other workers cannot overwrite its state.
+            await db.crash_live_loop_locks.update_one(
+                {"_id": LIVE_LOOP_LOCK_ID, "owner": owner},
+                {"$set": {"lease_until": datetime.now(timezone.utc) + timedelta(seconds=LIVE_LOOP_LEASE_SECONDS)}},
+            )
             win_rate = await get_win_rate("crash")
             winnable = random.random() < win_rate
             if winnable:
                 crash_point = round(random.uniform(1.30, 12.0), 2)
             else:
-                crash_point = round(random.uniform(1.00, 1.25), 2)
+                crash_point = round(random.uniform(1.02, 1.25), 2)
 
             round_id = new_id()
             wait_ends = datetime.now(timezone.utc) + timedelta(seconds=LIVE_WAIT_SECONDS)
@@ -1171,7 +1203,7 @@ async def crash_live_state():
     """Public — anyone can poll this to see the current global round state."""
     live = await db.crash_live.find_one({"id": "live"}, {"_id": 0})
     if not live:
-        return {"status": "waiting", "time_left": LIVE_WAIT_SECONDS, "multiplier": 1.0, "round_total_bet": 0.0, "round_player_count": 0}
+        return {"status": "waiting", "time_left": LIVE_WAIT_SECONDS, "wait_duration": LIVE_WAIT_SECONDS, "multiplier": 1.0, "round_total_bet": 0.0, "round_player_count": 0}
 
     round_id = live["round_id"]
     bets = await db.crash_live_bets.find({"round_id": round_id}, {"_id": 0, "bet": 1}).to_list(10000)
@@ -1182,12 +1214,12 @@ async def crash_live_state():
     if status == "waiting":
         wait_ends = datetime.fromisoformat(live["wait_ends_at"])
         time_left = max(0, (wait_ends - datetime.now(timezone.utc)).total_seconds())
-        return {"status": "waiting", "time_left": round(time_left, 1), "round_id": round_id, "round_total_bet": round_total_bet, "round_player_count": round_player_count}
+        return {"status": "waiting", "time_left": round(time_left, 3), "wait_duration": LIVE_WAIT_SECONDS, "round_id": round_id, "round_total_bet": round_total_bet, "round_player_count": round_player_count}
 
     if status == "flying":
         started = datetime.fromisoformat(live["started_at"])
         elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-        mult = crash_multiplier_at(elapsed)
+        mult = max(1.01, crash_multiplier_at(elapsed))
         return {"status": "flying", "multiplier": mult, "round_id": round_id, "round_total_bet": round_total_bet, "round_player_count": round_player_count}
 
     if status == "crashed":
@@ -1896,8 +1928,61 @@ def _sportmonks_request_sync(path: str, params: Optional[dict] = None) -> dict:
         logger.warning("CricketLiveAPI response error: %s", exc)
         raise HTTPException(502, "Invalid response from CricketLiveAPI.")
 
+# In-process CricketLiveAPI response cache. This prevents the fantasy screen
+# (and settlement worker/contest leaderboards) from repeatedly consuming quota
+# for identical provider requests. Cache is intentionally endpoint-specific.
+_CRICKET_CACHE: Dict[str, tuple[float, dict]] = {}
+_CRICKET_CACHE_LOCK = asyncio.Lock()
+_CRICKET_CACHE_MAX_ENTRIES = 500
+
+
+def _cricket_cache_ttl(path: str) -> int:
+    normalized = path.lstrip("/").lower()
+    if normalized.startswith("cricket/matches/live"):
+        return 75                 # Live status should remain reasonably fresh.
+    if normalized.startswith("cricket/matches/upcoming"):
+        return 300                # Fixtures change infrequently.
+    if normalized.startswith("cricket/matches/recent"):
+        return 300
+    if normalized.startswith("cricket/squads/"):
+        return 1800               # Official squads are relatively stable.
+    if normalized.startswith("fantasy/player-points/"):
+        return 30                 # Live fantasy points.
+    if normalized.startswith("fantasy/live-score/"):
+        return 20
+    return 15                     # Conservative default for other provider calls.
+
+
 async def _sportmonks_get(path: str, params: Optional[dict] = None) -> dict:
-    return await asyncio.to_thread(_sportmonks_request_sync, path, params)
+    # Include sorted query parameters in the key so different filters don't collide.
+    param_key = _json.dumps(params or {}, sort_keys=True, default=str)
+    cache_key = f"{path.lstrip('/')}?{param_key}"
+    ttl = _cricket_cache_ttl(path)
+    now = time.monotonic()
+
+    cached = _CRICKET_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    # Serialize cache misses to avoid multiple concurrent requests for the same
+    # endpoint (e.g. several contests refreshing the same match simultaneously).
+    async with _CRICKET_CACHE_LOCK:
+        now = time.monotonic()
+        cached = _CRICKET_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        result = await asyncio.to_thread(_sportmonks_request_sync, path, params)
+        if len(_CRICKET_CACHE) >= _CRICKET_CACHE_MAX_ENTRIES:
+            # Drop expired entries first; otherwise evict the earliest expiry.
+            expired = [key for key, value in _CRICKET_CACHE.items() if value[0] <= now]
+            for key in expired:
+                _CRICKET_CACHE.pop(key, None)
+            if len(_CRICKET_CACHE) >= _CRICKET_CACHE_MAX_ENTRIES:
+                oldest = min(_CRICKET_CACHE, key=lambda key: _CRICKET_CACHE[key][0])
+                _CRICKET_CACHE.pop(oldest, None)
+        _CRICKET_CACHE[cache_key] = (time.monotonic() + ttl, result)
+        return result
 
 def _sm_data(response: dict):
     """Unwrap CricketLiveAPI envelopes and common list containers safely."""
