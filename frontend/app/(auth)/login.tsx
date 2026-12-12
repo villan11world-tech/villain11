@@ -10,6 +10,7 @@ import { api } from '@/src/api';
 export default function Login() {
   const router = useRouter();
   const [email, setEmail] = useState('');
+  const [referral, setReferral] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -25,7 +26,7 @@ export default function Login() {
     try {
       // Send OTP through the backend SMTP endpoint.
       await api.sendOtp(normalizedEmail);
-      router.push({ pathname: '/(auth)/otp', params: { email: normalizedEmail } });
+      router.push({ pathname: '/(auth)/otp', params: { email: normalizedEmail, referral: referral.trim() } });
     } catch (e: any) {
       setError(e?.message || 'Unable to send OTP. Please try again.');
     } finally {
@@ -63,6 +64,8 @@ export default function Login() {
             style={inputStyle.base}
             placeholderTextColor={colors.onSurfaceMuted}
           />
+          <Text style={[styles.label, { marginTop: spacing.md }]}>Agent / Referral Code (optional)</Text>
+          <TextInput placeholder="Enter agent referral code if provided" autoCapitalize="characters" autoCorrect={false} value={referral} onChangeText={setReferral} style={inputStyle.base} placeholderTextColor={colors.onSurfaceMuted} />
           {error ? <Text style={styles.error}>{error}</Text> : null}
           <View style={{ height: spacing.lg }} />
           <PrimaryButton testID="login-send-otp-button" label="Send Email OTP" onPress={submit} loading={loading} />

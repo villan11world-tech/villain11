@@ -42,6 +42,9 @@ export default function AdminLogin() {
           {err && <Text style={styles.err}>{err}</Text>}
           <View style={{ height: 16 }} />
           <PrimaryButton testID="admin-login-btn" label="Sign in as Admin" onPress={submit} loading={loading} />
+          <Pressable onPress={() => router.push('/agent/login' as any)} style={{ marginTop: 18, alignItems: 'center', padding: 10 }}>
+            <Text style={{ color: '#0F766E', fontWeight: '800' }}>Agent Login →</Text>
+          </Pressable>
         </View>
       </ScrollView>
     </KeyboardAvoidingView>

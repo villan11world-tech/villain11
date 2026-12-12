@@ -8,6 +8,7 @@ import { colors, spacing, radius, shadows } from '@/src/theme';
 import { api, setAdminToken } from '@/src/api';
 
 const MENU = [
+  { id: 'agents', label: 'Agent Management', icon: 'people-circle', color: '#14B8A6', to: '/admin/agents' },
   { id: 'users', label: 'User Management', icon: 'people', color: '#5B8CFF', to: '/admin/users' },
   { id: 'deposits', label: 'Deposit Requests', icon: 'add-circle', color: '#2ECA7F', to: '/admin/deposits' },
   { id: 'withdrawals', label: 'Withdrawal Requests', icon: 'arrow-up-circle', color: '#FFB020', to: '/admin/withdrawals' },

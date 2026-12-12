@@ -214,6 +214,7 @@ const dtTigerAnimatedStyle = useAnimatedStyle(() => ({
   const [liveStatus, setLiveStatus] = useState<'waiting' | 'flying' | 'crashed'>('waiting');
   const [liveRoundId, setLiveRoundId] = useState<string | null>(null);
   const [waitingSeconds, setWaitingSeconds] = useState(5);
+  const [waitingProgress, setWaitingProgress] = useState(1);
   const [myLiveBetPlaced, setMyLiveBetPlaced] = useState(false);
   const livePollTimer = useRef<any>(null);
   const crashSoundRef = useRef<Audio.Sound | null>(null);
@@ -277,6 +278,7 @@ const dtTigerAnimatedStyle = useAnimatedStyle(() => ({
     let timer: ReturnType<typeof setTimeout> | null = null;
     let previousStatus: string | null = null;
     let previousRoundId: string | null = null;
+    let phaseForRound: 'waiting' | 'flying' | 'crashed' | null = null;
 
     // Poll sequentially: never allow slow requests to overlap and return stale states.
     const pollLiveState = async () => {
@@ -285,6 +287,10 @@ const dtTigerAnimatedStyle = useAnimatedStyle(() => ({
         if (!active) return;
 
         const roundChanged = !!st.round_id && st.round_id !== previousRoundId;
+        // Round phases are monotonic. Ignore delayed responses that move an active round backwards.
+        if (!roundChanged && phaseForRound === 'flying' && st.status === 'waiting') return;
+        if (!roundChanged && phaseForRound === 'crashed' && st.status !== 'crashed') return;
+        if (roundChanged) phaseForRound = null;
         const statusChanged = st.status !== previousStatus;
 
         if (roundChanged) {
@@ -297,6 +303,7 @@ const dtTigerAnimatedStyle = useAnimatedStyle(() => ({
         }
 
         if (st.status === 'waiting') {
+          phaseForRound = 'waiting';
           // Reset visuals only at the transition/new round, not on every poll.
           if (statusChanged || roundChanged) {
             setLiveStatus('waiting');
@@ -316,9 +323,14 @@ const dtTigerAnimatedStyle = useAnimatedStyle(() => ({
             setResult(null);
           }
           if (typeof st.time_left === 'number') {
-            setWaitingSeconds(Math.max(0, Math.ceil(st.time_left)));
+            const remaining = Math.max(0, Math.min(5, st.time_left));
+            setWaitingSeconds(Math.ceil(remaining));
+            setWaitingProgress(remaining / 5);
           }
         } else if (st.status === 'flying') {
+          phaseForRound = 'flying';
+          // Only enter flight after the server's waiting phase has reached zero.
+          setWaitingProgress(0);
           if (statusChanged || roundChanged) {
             setLiveStatus('flying');
             setFlying(true);
@@ -345,13 +357,14 @@ const dtTigerAnimatedStyle = useAnimatedStyle(() => ({
             setLiveMult(multiplier.toFixed(2));
             // Smoothly interpolate between server snapshots instead of snapping every poll.
             const targetProgress = Math.max(0, Math.min(1, (multiplier - 1) / 10));
-            cancelAnimation(fly);
-            fly.value = withTiming(targetProgress, {
-              duration: 240,
+            const forwardProgress = Math.max(fly.value, targetProgress);
+            fly.value = withTiming(forwardProgress, {
+              duration: 360,
               easing: Easing.linear,
             });
           }
         } else if (st.status === 'crashed') {
+          phaseForRound = 'crashed';
           if (statusChanged || roundChanged) {
             setLiveStatus('crashed');
             setFlying(false);
@@ -1204,7 +1217,7 @@ function getPlanePoint(progress: number, height: number) {
   'worklet';
   const p = Math.min(1, Math.max(0, progress));
   const centerProgress = Math.min(p / 0.35, 1);
-  const hoverX = centerProgress >= 1 ? Math.sin(p * Math.PI * 6) * 5 : 0;
+  const hoverX = 0;
   const hoverY = centerProgress >= 1 ? Math.sin(p * Math.PI * 10) * 10 : 0;
 
   const baseX = TRAIL_START_X + PLANE_TAIL_OFFSET_X;
@@ -1384,8 +1397,8 @@ const cardStyle3 = useAnimatedStyle(() => ({
                     {liveStatus === 'waiting' && (
                       <View pointerEvents="none" style={styles.aviatorWaitingOverlay}>
                         <Text style={styles.aviatorWaitingLabel}>NEXT ROUND IN</Text>
-                        <View style={styles.aviatorTimerRing}>
-                          <Text style={styles.aviatorTimerNumber}>{waitingSeconds}</Text>
+                        <View style={styles.aviatorTimerCapsule}>
+                          <View style={[styles.aviatorTimerFill, { width: `${Math.max(0, Math.min(1, waitingProgress)) * 100}%` }]} />
                         </View>
                         <Text style={styles.aviatorWaitingSub}>GET READY</Text>
                       </View>
@@ -2945,16 +2958,15 @@ aviatorWaitingLabel: {
   color: '#DDF7FF', fontSize: 13, fontWeight: '900', letterSpacing: 3,
   textShadowColor: '#00C8FF', textShadowRadius: 12, marginBottom: 12,
 },
-aviatorTimerRing: {
-  width: 100, height: 100, borderRadius: 50,
-  alignItems: 'center', justifyContent: 'center',
-  borderWidth: 3, borderColor: '#00E5FF',
-  backgroundColor: 'rgba(2, 18, 42, 0.78)',
-  shadowColor: '#00D9FF', shadowOpacity: 0.9, shadowRadius: 18, elevation: 12,
+aviatorTimerCapsule: {
+  width: 142, height: 16, borderRadius: 8, overflow: 'hidden',
+  justifyContent: 'center', borderWidth: 1, borderColor: 'rgba(0,229,255,0.7)',
+  backgroundColor: 'rgba(2,18,42,0.82)',
+  shadowColor: '#00D9FF', shadowOpacity: 0.65, shadowRadius: 10, elevation: 8,
 },
-aviatorTimerNumber: {
-  color: '#FFFFFF', fontSize: 54, fontWeight: '900',
-  textShadowColor: '#00D9FF', textShadowRadius: 16,
+aviatorTimerFill: {
+  height: 7, marginLeft: 3, borderRadius: 4, backgroundColor: '#19E68C',
+  shadowColor: '#19E68C', shadowOpacity: 0.85, shadowRadius: 5, elevation: 3,
 },
 aviatorWaitingSub: {
   marginTop: 12, color: '#00E5FF', fontSize: 12, fontWeight: '900', letterSpacing: 4,

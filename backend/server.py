@@ -18,6 +18,7 @@ import logging
 import smtplib
 import math
 import asyncio
+import time
 import io
 import base64
 import random
@@ -48,7 +49,7 @@ SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_EMAIL = os.environ.get("SMTP_EMAIL", "").strip()
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").strip()
-SMTP_FROM = os.environ.get("SMTP_FROM", "").strip() or SMTP_EMAILl
+SMTP_FROM = os.environ.get("SMTP_FROM", "").strip() or SMTP_EMAIL
 PLAYER_WIN_RATE = float(os.environ.get("PLAYER_WIN_RATE", "0.38"))
 
 client = AsyncIOMotorClient(mongo_url)
@@ -137,6 +138,24 @@ async def get_current_admin(authorization: Optional[str] = Header(None)) -> dict
     return admin
 
 
+async def get_current_agent(authorization: Optional[str] = Header(None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing token")
+    token = authorization.split(" ", 1)[1]
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except jwt.PyJWTError:
+        raise HTTPException(401, "Invalid token")
+    if payload.get("role") != "agent":
+        raise HTTPException(403, "Agent only")
+    agent = clean(await db.agents.find_one({"id": payload["sub"]}))
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    if not agent.get("active", True):
+        raise HTTPException(403, "Agent account is deactivated")
+    return agent
+
+
 # ------- SMTP Email OTP helpers -------
 def gen_otp() -> str:
     return "".join(secrets.choice(string.digits) for _ in range(6))
@@ -179,6 +198,11 @@ class VerifyOtpIn(BaseModel):
 class AdminLoginIn(BaseModel):
     phone: str
     password: str
+
+class AgentCreateIn(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=8, max_length=128)
+    name: str = Field(min_length=1, max_length=80)
 
 
 class PlayGameIn(BaseModel):
@@ -414,18 +438,49 @@ async def get_win_rate(game: Optional[str] = None) -> float:
 # =========================================================
 LIVE_WAIT_SECONDS = 5
 LIVE_CRASH_PAUSE_SECONDS = 3
+LIVE_LOOP_LOCK_ID = "global-crash-round-loop"
+LIVE_LOOP_LEASE_SECONDS = 60
 
 
 async def live_round_loop():
-    """Runs forever in the background. One global round at a time."""
+    """Exactly one process owns the global round scheduler across all workers."""
+    owner = new_id()
+    owns_scheduler = False
     while True:
         try:
+            # Atomic lease acquisition. A duplicate-key upsert means another worker owns it.
+            if not owns_scheduler:
+                now = datetime.now(timezone.utc)
+                try:
+                    lock_result = await db.crash_live_loop_locks.update_one(
+                        {"_id": LIVE_LOOP_LOCK_ID, "$or": [
+                            {"lease_until": {"$lte": now}},
+                            {"owner": owner},
+                        ]},
+                        {"$set": {
+                            "owner": owner,
+                            "lease_until": now + timedelta(seconds=LIVE_LOOP_LEASE_SECONDS),
+                        }},
+                        upsert=True,
+                    )
+                    owns_scheduler = bool(lock_result.matched_count or lock_result.upserted_id)
+                except Exception:
+                    owns_scheduler = False
+                if not owns_scheduler:
+                    await asyncio.sleep(3)
+                    continue
+
+            # Renew before creating each round; other workers cannot overwrite its state.
+            await db.crash_live_loop_locks.update_one(
+                {"_id": LIVE_LOOP_LOCK_ID, "owner": owner},
+                {"$set": {"lease_until": datetime.now(timezone.utc) + timedelta(seconds=LIVE_LOOP_LEASE_SECONDS)}},
+            )
             win_rate = await get_win_rate("crash")
             winnable = random.random() < win_rate
             if winnable:
                 crash_point = round(random.uniform(1.30, 12.0), 2)
             else:
-                crash_point = round(random.uniform(1.00, 1.25), 2)
+                crash_point = round(random.uniform(1.02, 1.25), 2)
 
             round_id = new_id()
             wait_ends = datetime.now(timezone.utc) + timedelta(seconds=LIVE_WAIT_SECONDS)
@@ -577,6 +632,11 @@ async def verify_otp(payload: VerifyOtpIn):
 
     # Find or create the player by verified email address.
     user = clean(await db.users.find_one({"email": email}))
+    referral_value = (payload.referral or "").strip() or None
+    if referral_value:
+        matched_agent = await db.agents.find_one({"referral_code": referral_value, "active": True}, {"_id": 0, "id": 1, "referral_code": 1})
+        if matched_agent:
+            referral_value = matched_agent.get("referral_code")
     if not user:
         cfg = await db.payment_config.find_one({"id": "default"}) or {}
         welcome_bonus = float(cfg.get("welcome_bonus", 50.0))
@@ -593,7 +653,7 @@ async def verify_otp(payload: VerifyOtpIn):
             "vip_tier": "bronze",
             "total_wagered": 0.0,
             "referral_code": secrets.token_urlsafe(6),
-            "referred_by": payload.referral,
+            "referred_by": referral_value,
             "created_at": now_iso(),
             "last_login": now_iso(),
         }
@@ -608,7 +668,13 @@ async def verify_otp(payload: VerifyOtpIn):
             "created_at": now_iso(),
         })
     else:
-        await db.users.update_one({"id": user["id"]}, {"$set": {"last_login": now_iso()}})
+        user_update = {"last_login": now_iso()}
+        # Existing accounts without an agent assignment can attach to an active agent using its referral code.
+        if referral_value and not user.get("referred_by"):
+            matched_agent = await db.agents.find_one({"referral_code": referral_value, "active": True}, {"_id": 0, "id": 1})
+            if matched_agent:
+                user_update["referred_by"] = referral_value
+        await db.users.update_one({"id": user["id"]}, {"$set": user_update})
 
     await db.otps.delete_many({"email": email})
     token = create_token(user["id"], "user")
@@ -1171,7 +1237,7 @@ async def crash_live_state():
     """Public — anyone can poll this to see the current global round state."""
     live = await db.crash_live.find_one({"id": "live"}, {"_id": 0})
     if not live:
-        return {"status": "waiting", "time_left": LIVE_WAIT_SECONDS, "multiplier": 1.0, "round_total_bet": 0.0, "round_player_count": 0}
+        return {"status": "waiting", "time_left": LIVE_WAIT_SECONDS, "wait_duration": LIVE_WAIT_SECONDS, "multiplier": 1.0, "round_total_bet": 0.0, "round_player_count": 0}
 
     round_id = live["round_id"]
     bets = await db.crash_live_bets.find({"round_id": round_id}, {"_id": 0, "bet": 1}).to_list(10000)
@@ -1182,12 +1248,12 @@ async def crash_live_state():
     if status == "waiting":
         wait_ends = datetime.fromisoformat(live["wait_ends_at"])
         time_left = max(0, (wait_ends - datetime.now(timezone.utc)).total_seconds())
-        return {"status": "waiting", "time_left": round(time_left, 1), "round_id": round_id, "round_total_bet": round_total_bet, "round_player_count": round_player_count}
+        return {"status": "waiting", "time_left": round(time_left, 3), "wait_duration": LIVE_WAIT_SECONDS, "round_id": round_id, "round_total_bet": round_total_bet, "round_player_count": round_player_count}
 
     if status == "flying":
         started = datetime.fromisoformat(live["started_at"])
         elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-        mult = crash_multiplier_at(elapsed)
+        mult = max(1.01, crash_multiplier_at(elapsed))
         return {"status": "flying", "multiplier": mult, "round_id": round_id, "round_total_bet": round_total_bet, "round_player_count": round_player_count}
 
     if status == "crashed":
@@ -1567,6 +1633,251 @@ async def admin_login(payload: AdminLoginIn):
     return {"token": create_token(admin["id"], "admin"), "admin": {"id": admin["id"], "phone": admin["phone"], "name": admin["name"]}}
 
 
+@api.post("/agent/login")
+async def agent_login(payload: Dict[str, Any]):
+    username = str(payload.get("username", "")).strip().lower()
+    password = str(payload.get("password", ""))
+    agent = await db.agents.find_one({"username": username})
+    if not agent or not verify_password(password, agent.get("password_hash", "")):
+        raise HTTPException(401, "Invalid username or password")
+    if not agent.get("active", True):
+        raise HTTPException(403, "Agent account is deactivated")
+    return {"token": create_token(agent["id"], "agent"), "agent": {"id": agent["id"], "username": agent["username"], "name": agent["name"], "balance": agent.get("balance", 0)}}
+
+
+@api.get("/admin/agents")
+async def admin_agents(admin=Depends(get_current_admin)):
+    agents = await db.agents.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", -1).to_list(500)
+    for agent in agents:
+        agent["total_users"] = await db.users.count_documents({"referred_by": agent.get("referral_code")})
+    return agents
+
+
+@api.post("/admin/agents")
+async def admin_create_agent(payload: AgentCreateIn, admin=Depends(get_current_admin)):
+    username = payload.username.strip().lower()
+    if not username or not username.replace("_", "").replace(".", "").isalnum():
+        raise HTTPException(400, "Username may contain letters, numbers, dot and underscore")
+    if await db.agents.find_one({"username": username}):
+        raise HTTPException(409, "Username already exists")
+    doc = {"id": new_id(), "username": username, "name": payload.name.strip(), "password_hash": hash_password(payload.password),
+           "referral_code": "AG" + secrets.token_urlsafe(7), "balance": 0.0, "active": True, "created_at": now_iso(), "created_by": admin.get("id")}
+    await db.agents.insert_one(doc.copy())
+    return {k: v for k, v in doc.items() if k != "password_hash"}
+
+
+@api.patch("/admin/agents/{agent_id}/status")
+async def admin_agent_status(agent_id: str, payload: Dict[str, Any], admin=Depends(get_current_admin)):
+    active = payload.get("active")
+    if not isinstance(active, bool):
+        raise HTTPException(400, "active must be boolean")
+    result = await db.agents.update_one({"id": agent_id}, {"$set": {"active": active}})
+    if not result.matched_count:
+        raise HTTPException(404, "Agent not found")
+    return {"success": True, "active": active}
+
+
+@api.post("/admin/agents/{agent_id}/wallet/send")
+async def admin_agent_wallet_send(agent_id: str, payload: Dict[str, Any], admin=Depends(get_current_admin)):
+    try:
+        amount = float(payload.get("amount", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Invalid coin amount")
+    if not math.isfinite(amount) or amount <= 0 or amount > 100000000 or not amount.is_integer():
+        raise HTTPException(400, "Amount must be a positive whole number up to 100000000")
+
+    agent = await db.agents.find_one({"id": agent_id}, {"_id": 0, "password_hash": 0})
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+
+    # Credit the agent atomically. If ledger persistence fails, reverse the credit
+    # so the UI never reports a failed transfer while leaving coins credited.
+    credited = await db.agents.update_one({"id": agent_id}, {"$inc": {"balance": amount}})
+    if not credited.modified_count:
+        raise HTTPException(404, "Agent not found")
+
+    ledger = {
+        "id": new_id(),
+        "agent_id": agent_id,
+        "kind": "master_credit",
+        "amount": amount,
+        "reason": str(payload.get("reason") or "Master Admin transfer")[:160],
+        "by_admin": admin.get("id"),
+        "created_at": now_iso(),
+    }
+    try:
+        await db.agent_transactions.insert_one(ledger.copy())
+    except Exception as exc:
+        await db.agents.update_one({"id": agent_id}, {"$inc": {"balance": -amount}})
+        logger.exception("Master-to-agent ledger insert failed; credit rolled back")
+        raise HTTPException(500, "Coin transfer could not be recorded; wallet credit was rolled back") from exc
+
+    fresh_agent = await db.agents.find_one({"id": agent_id}, {"_id": 0, "password_hash": 0})
+    return {"success": True, "balance": fresh_agent.get("balance", 0), "transaction": ledger}
+@api.get("/admin/agents/{agent_id}/details")
+async def admin_agent_details(agent_id: str, admin=Depends(get_current_admin)):
+    agent = await db.agents.find_one({"id": agent_id}, {"_id": 0, "password_hash": 0})
+    if not agent: raise HTTPException(404, "Agent not found")
+    users = await db.users.find({"referred_by": agent.get("referral_code")}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    user_ids = [u.get("id") for u in users if u.get("id")]
+    deposits = await db.deposits.find({"user_id": {"$in": user_ids}}, {"_id": 0}).sort("created_at", -1).to_list(1000) if user_ids else []
+    withdrawals = await db.withdrawals.find({"user_id": {"$in": user_ids}}, {"_id": 0}).sort("created_at", -1).to_list(1000) if user_ids else []
+    transactions = await db.transactions.find({"user_id": {"$in": user_ids}}, {"_id": 0}).to_list(5000) if user_ids else []
+    bets = sum(abs(float(t.get("amount", 0) or 0)) for t in transactions if t.get("kind") == "bet")
+    wins = sum(float(t.get("amount", 0) or 0) for t in transactions if t.get("kind") == "win")
+    # Per-user reports for Master Admin: wager volume, wins and inferred losing bets.
+    per_user: Dict[str, Dict[str, float]] = {}
+    for t in transactions:
+        uid = t.get("user_id")
+        if not uid: continue
+        stats = per_user.setdefault(uid, {"bet_count": 0, "win_count": 0, "total_bets": 0.0, "total_wins": 0.0})
+        if t.get("kind") == "bet":
+            stats["bet_count"] += 1
+            stats["total_bets"] += abs(float(t.get("amount", 0) or 0))
+        elif t.get("kind") == "win":
+            stats["win_count"] += 1
+            stats["total_wins"] += float(t.get("amount", 0) or 0)
+    for user_doc in users:
+        stats = per_user.get(user_doc.get("id"), {})
+        user_doc.update(stats)
+        user_doc["loss_count"] = max(0, int(stats.get("bet_count", 0) - stats.get("win_count", 0)))
+    wallet_transactions = await db.agent_transactions.find(
+        {"agent_id": agent_id}, {"_id": 0}
+    ).sort("created_at", -1).to_list(500)
+    return {"agent": agent, "users": users, "total_users": len(users), "total_bets": bets, "total_wins": wins,
+            "deposits": deposits, "withdrawals": withdrawals, "wallet_transactions": wallet_transactions,
+            "approved_deposits": sum(float(d.get("amount",0) or 0) for d in deposits if d.get("status") == "approved"),
+            "approved_withdrawals": sum(float(w.get("amount",0) or 0) for w in withdrawals if w.get("status") == "approved"),
+            "win_count": sum(1 for t in transactions if t.get("kind") == "win"), "bet_count": sum(1 for t in transactions if t.get("kind") == "bet")}
+
+
+@api.get("/agent/dashboard")
+async def agent_dashboard(agent=Depends(get_current_agent)):
+    # Dashboard aggregates only the users assigned to this Agent ID.
+    assigned_query = {"referred_by": agent.get("referral_code")}
+    count = await db.users.count_documents(assigned_query)
+    assigned_users = await db.users.find(assigned_query, {"_id": 0, "id": 1}).to_list(5000)
+    user_ids = [u.get("id") for u in assigned_users if u.get("id")]
+
+    transactions = await db.transactions.find(
+        {"user_id": {"$in": user_ids}}, {"_id": 0, "kind": 1, "amount": 1}
+    ).to_list(20000) if user_ids else []
+    bets = [t for t in transactions if t.get("kind") == "bet"]
+    wins = [t for t in transactions if t.get("kind") == "win"]
+
+    deposits = await db.deposits.find(
+        {"user_id": {"$in": user_ids}, "status": "approved"}, {"_id": 0, "amount": 1}
+    ).to_list(10000) if user_ids else []
+    withdrawals = await db.withdrawals.find(
+        {"user_id": {"$in": user_ids}, "status": "approved"}, {"_id": 0, "amount": 1}
+    ).to_list(10000) if user_ids else []
+
+    return {
+        "name": agent.get("name"), "username": agent.get("username"),
+        "balance": agent.get("balance", 0), "total_users": count,
+        "referral_code": agent.get("referral_code"),
+        "bet_count": len(bets), "win_count": len(wins),
+        "loss_count": max(0, len(bets) - len(wins)),
+        "total_bets": sum(abs(float(t.get("amount", 0) or 0)) for t in bets),
+        "total_wins": sum(float(t.get("amount", 0) or 0) for t in wins),
+        "approved_deposits": sum(float(d.get("amount", 0) or 0) for d in deposits),
+        "approved_withdrawals": sum(float(w.get("amount", 0) or 0) for w in withdrawals),
+    }
+
+
+@api.get("/agent/users")
+async def agent_users(agent=Depends(get_current_agent), q: Optional[str] = None):
+    query: Dict[str, Any] = {"referred_by": agent.get("referral_code")}
+    if q:
+        query["$or"] = [{"uid": {"$regex": q, "$options": "i"}}, {"name": {"$regex": q, "$options": "i"}}, {"email": {"$regex": q, "$options": "i"}}]
+    return await db.users.find(query, {"_id": 0, "email": 1, "id": 1, "uid": 1, "name": 1, "balance": 1, "created_at": 1, "blocked": 1}).sort("created_at", -1).to_list(500)
+
+
+@api.get("/agent/users/{uid}/details")
+async def agent_user_details(uid: str, agent=Depends(get_current_agent)):
+    user = await db.users.find_one({"$and": [{"referred_by": agent.get("referral_code")}, {"$or": [{"uid": uid}, {"id": uid}]}]}, {"_id": 0})
+    if not user: raise HTTPException(404, "User not found under this agent")
+    transactions = await db.transactions.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(3000)
+    deposits = await db.deposits.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(300)
+    withdrawals = await db.withdrawals.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(300)
+    bet_rows = [t for t in transactions if t.get("kind") == "bet"]
+    win_rows = [t for t in transactions if t.get("kind") == "win"]
+    return {"user": user, "bet_count": len(bet_rows), "win_count": len(win_rows), "loss_count": max(0, len(bet_rows)-len(win_rows)),
+            "total_bets": sum(abs(float(t.get("amount",0) or 0)) for t in bet_rows),
+            "total_wins": sum(float(t.get("amount",0) or 0) for t in win_rows),
+            "deposits": deposits, "withdrawals": withdrawals, "transactions": transactions}
+
+
+@api.post("/agent/users/{uid}/send-coins")
+async def agent_send_coins(uid: str, payload: Dict[str, Any], agent=Depends(get_current_agent)):
+    try:
+        amount = float(payload.get("amount", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Invalid coin amount")
+    if not math.isfinite(amount) or amount <= 0 or amount > 100000000 or not amount.is_integer():
+        raise HTTPException(400, "Amount must be a positive whole number up to 100000000")
+
+    user = await db.users.find_one({
+        "$and": [
+            {"referred_by": agent.get("referral_code")},
+            {"$or": [{"uid": uid}, {"id": uid}]},
+        ]
+    })
+    if not user:
+        raise HTTPException(404, "User not found under this agent")
+
+    # Debit agent balance atomically before issuing the user credit.
+    debited = await db.agents.update_one(
+        {"id": agent["id"], "balance": {"$gte": amount}},
+        {"$inc": {"balance": -amount}},
+    )
+    if not debited.modified_count:
+        raise HTTPException(400, "Insufficient agent wallet balance")
+
+    user_credited = False
+    user_tx = None
+    ledger = {
+        "id": new_id(),
+        "agent_id": agent["id"],
+        "user_id": user["id"],
+        "user_uid": user.get("uid"),
+        "kind": "user_credit",
+        "amount": -amount,
+        "reason": str(payload.get("reason") or "Agent coin transfer")[:160],
+        "created_at": now_iso(),
+    }
+    try:
+        user_update = await db.users.update_one({"id": user["id"]}, {"$inc": {"balance": amount}})
+        if not user_update.modified_count:
+            raise RuntimeError("User wallet was not updated")
+        user_credited = True
+
+        user_tx = await add_transaction(
+            user["id"],
+            "bonus",
+            amount,
+            {"reason": ledger["reason"], "by_agent": agent["id"], "agent_username": agent.get("username")},
+        )
+        await db.agent_transactions.insert_one(ledger.copy())
+    except Exception as exc:
+        # Best-effort compensating rollback for partial writes.
+        if user_credited:
+            await db.users.update_one({"id": user["id"]}, {"$inc": {"balance": -amount}})
+        if user_tx and user_tx.get("id"):
+            await db.transactions.delete_one({"id": user_tx["id"]})
+        await db.agent_transactions.delete_one({"id": ledger["id"]})
+        await db.agents.update_one({"id": agent["id"]}, {"$inc": {"balance": amount}})
+        logger.exception("Agent-to-user coin transfer failed; compensating rollback attempted")
+        raise HTTPException(500, "Coin transfer failed; wallet changes were rolled back") from exc
+
+    fresh = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+    fresh_agent = await db.agents.find_one({"id": agent["id"]}, {"_id": 0, "password_hash": 0})
+    return {"success": True, "user": fresh, "agent_balance": fresh_agent.get("balance", 0), "transaction": ledger}
+@api.get("/agent/wallet/history")
+async def agent_wallet_history(agent=Depends(get_current_agent)):
+    return await db.agent_transactions.find({"agent_id": agent["id"]}, {"_id": 0}).sort("created_at", -1).to_list(500)
+
+
 @api.get("/admin/dashboard")
 async def admin_dashboard(admin=Depends(get_current_admin)):
     total_users = await db.users.count_documents({})
@@ -1596,7 +1907,17 @@ async def admin_dashboard(admin=Depends(get_current_admin)):
 async def admin_list_users(admin=Depends(get_current_admin), q: Optional[str] = None):
     query: dict = {}
     if q:
-        query = {"$or": [{"phone": {"$regex": q, "$options": "i"}}, {"uid": {"$regex": q, "$options": "i"}}, {"name": {"$regex": q, "$options": "i"}}]}
+        # Search by public UID, internal ID, username, email, phone or display name.
+        # Escape regex input so punctuation in usernames is treated literally.
+        safe_q = re.escape(str(q).strip())
+        query = {"$or": [
+            {"id": {"$regex": safe_q, "$options": "i"}},
+            {"uid": {"$regex": safe_q, "$options": "i"}},
+            {"username": {"$regex": safe_q, "$options": "i"}},
+            {"email": {"$regex": safe_q, "$options": "i"}},
+            {"phone": {"$regex": safe_q, "$options": "i"}},
+            {"name": {"$regex": safe_q, "$options": "i"}},
+        ]}
     return await db.users.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
 
 
@@ -1614,11 +1935,21 @@ async def admin_adjust_balance(uid: str, payload: Dict[str, Any], admin=Depends(
         raise HTTPException(400, "Coins amount is too large")
 
     reason = str(payload.get("reason", "Admin adjustment")).strip()[:160] or "Admin adjustment"
+    # Resolve recipient robustly for admin sends: internal ID, public UID,
+    # username, email, phone, or exact display name.
     user = await db.users.find_one({"id": uid})
     if not user:
         user = await db.users.find_one({"uid": uid})
     if not user:
-        raise HTTPException(404, "User not found")
+        user = await db.users.find_one({"username": {"$regex": f"^{re.escape(uid)}$", "$options": "i"}})
+    if not user:
+        user = await db.users.find_one({"email": {"$regex": f"^{re.escape(uid)}$", "$options": "i"}})
+    if not user:
+        user = await db.users.find_one({"phone": uid})
+    if not user:
+        user = await db.users.find_one({"name": {"$regex": f"^{re.escape(uid)}$", "$options": "i"}})
+    if not user:
+        raise HTTPException(404, "User not found. Search using UID, username, email, phone, or exact name.")
 
     user_id = user.get("id")
     if not user_id:
@@ -1896,8 +2227,61 @@ def _sportmonks_request_sync(path: str, params: Optional[dict] = None) -> dict:
         logger.warning("CricketLiveAPI response error: %s", exc)
         raise HTTPException(502, "Invalid response from CricketLiveAPI.")
 
+# In-process CricketLiveAPI response cache. This prevents the fantasy screen
+# (and settlement worker/contest leaderboards) from repeatedly consuming quota
+# for identical provider requests. Cache is intentionally endpoint-specific.
+_CRICKET_CACHE: Dict[str, tuple[float, dict]] = {}
+_CRICKET_CACHE_LOCK = asyncio.Lock()
+_CRICKET_CACHE_MAX_ENTRIES = 500
+
+
+def _cricket_cache_ttl(path: str) -> int:
+    normalized = path.lstrip("/").lower()
+    if normalized.startswith("cricket/matches/live"):
+        return 75                 # Live status should remain reasonably fresh.
+    if normalized.startswith("cricket/matches/upcoming"):
+        return 300                # Fixtures change infrequently.
+    if normalized.startswith("cricket/matches/recent"):
+        return 300
+    if normalized.startswith("cricket/squads/"):
+        return 1800               # Official squads are relatively stable.
+    if normalized.startswith("fantasy/player-points/"):
+        return 30                 # Live fantasy points.
+    if normalized.startswith("fantasy/live-score/"):
+        return 20
+    return 15                     # Conservative default for other provider calls.
+
+
 async def _sportmonks_get(path: str, params: Optional[dict] = None) -> dict:
-    return await asyncio.to_thread(_sportmonks_request_sync, path, params)
+    # Include sorted query parameters in the key so different filters don't collide.
+    param_key = _json.dumps(params or {}, sort_keys=True, default=str)
+    cache_key = f"{path.lstrip('/')}?{param_key}"
+    ttl = _cricket_cache_ttl(path)
+    now = time.monotonic()
+
+    cached = _CRICKET_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    # Serialize cache misses to avoid multiple concurrent requests for the same
+    # endpoint (e.g. several contests refreshing the same match simultaneously).
+    async with _CRICKET_CACHE_LOCK:
+        now = time.monotonic()
+        cached = _CRICKET_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        result = await asyncio.to_thread(_sportmonks_request_sync, path, params)
+        if len(_CRICKET_CACHE) >= _CRICKET_CACHE_MAX_ENTRIES:
+            # Drop expired entries first; otherwise evict the earliest expiry.
+            expired = [key for key, value in _CRICKET_CACHE.items() if value[0] <= now]
+            for key in expired:
+                _CRICKET_CACHE.pop(key, None)
+            if len(_CRICKET_CACHE) >= _CRICKET_CACHE_MAX_ENTRIES:
+                oldest = min(_CRICKET_CACHE, key=lambda key: _CRICKET_CACHE[key][0])
+                _CRICKET_CACHE.pop(oldest, None)
+        _CRICKET_CACHE[cache_key] = (time.monotonic() + ttl, result)
+        return result
 
 def _sm_data(response: dict):
     """Unwrap CricketLiveAPI envelopes and common list containers safely."""

@@ -10,7 +10,7 @@ import { api, setToken } from '@/src/api';
 
 export default function OTP() {
   const router = useRouter();
-  const { email } = useLocalSearchParams<{ email: string }>();
+  const { email, referral } = useLocalSearchParams<{ email: string; referral?: string }>();
   const normalizedEmail = String(email || '').trim().toLowerCase();
   const [digits, setDigits] = useState<string[]>(['', '', '', '', '', '']);
   const inputs = useRef<Array<TextInput | null>>([]);
@@ -49,7 +49,7 @@ export default function OTP() {
     setError(null);
     setLoading(true);
     try {
-      const res = await api.verifyOtp(normalizedEmail, code);
+      const res = await api.verifyOtp(normalizedEmail, code, undefined, String(referral || '').trim() || undefined);
       await setToken(res.token);
       router.replace('/(tabs)');
     } catch (e: any) {

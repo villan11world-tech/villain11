@@ -18,9 +18,11 @@ import { api } from '@/src/api';
 export default function SendCoinsScreen() {
 const router = useRouter();
 
+const [targetType, setTargetType] = useState<'user' | 'agent'>('user');
 const [search, setSearch] = useState('');
 const [users, setUsers] = useState<any[]>([]);
 const [selectedUser, setSelectedUser] = useState<any>(null);
+const [selectedAgent, setSelectedAgent] = useState<any>(null);
 const [amount, setAmount] = useState('');
 const [reason, setReason] = useState('Admin Bonus');
 const [loading, setLoading] = useState(false);
@@ -30,7 +32,7 @@ const searchUsers = async () => {
 const query = search.trim();
 
 if (!query) {
-  Alert.alert('Required', 'User ID, UID, phone ya name daalein.');
+  Alert.alert('Required', 'UID, username, email, phone ya name daalein.');
   return;
 }
 
@@ -62,14 +64,24 @@ try {
 
 };
 
+const searchAgents = async () => {
+const query = search.trim().toLowerCase();
+if (!query) { Alert.alert('Required', 'Agent username daalein.'); return; }
+setSearching(true); setUsers([]); setSelectedAgent(null); setSelectedUser(null);
+try {
+  const result = await api.adminAgents();
+  const list = Array.isArray(result) ? result : result?.agents || [];
+  const matches = list.filter((agent: any) => String(agent.username || '').toLowerCase().includes(query));
+  setUsers(matches);
+  if (!matches.length) Alert.alert('Agent Not Found', 'Koi agent username nahi mila.');
+  else if (matches.length === 1) setSelectedAgent(matches[0]);
+} catch (error: any) { Alert.alert('Search Failed', error?.message || 'Agents load nahi hue.'); }
+finally { setSearching(false); }
+};
+
 const sendCoins = () => {
-if (!selectedUser) {
-Alert.alert(
-'Select User',
-'Pehle Search User karke user select karein.'
-);
-return;
-}
+if (targetType === 'user' && !selectedUser) { Alert.alert('Select User', 'Pehle user search karke select karein.'); return; }
+if (targetType === 'agent' && !selectedAgent) { Alert.alert('Select Agent', 'Pehle agent username search karke select karein.'); return; }
 
 const coins = Number(amount);
 
@@ -86,19 +98,13 @@ if (coins > 100000000) {
   return;
 }
 
-const internalId = selectedUser.id;
-
-if (!internalId) {
-  Alert.alert(
-    'User ID Missing',
-    'User ka internal ID nahi mila. Backend response check karein.'
-  );
-  return;
-}
+const recipient = targetType === 'agent' ? selectedAgent : selectedUser;
+const internalId = recipient?.id;
+if (!internalId) { Alert.alert('ID Missing', 'Recipient ka internal ID nahi mila.'); return; }
 
 Alert.alert(
   'Confirm Coin Transfer',
-  `${coins} coins bhejein?\n\nName: ${selectedUser.name || 'N/A'}\nUID: ${selectedUser.uid || 'N/A'}\nCurrent Balance: ${selectedUser.balance ?? 0}`,
+  `${coins} coins bhejein?\n\n${targetType === 'agent' ? 'Agent Username: @' + (recipient.username || 'N/A') : 'Name: ' + (recipient.name || 'N/A')}\n${targetType === 'agent' ? 'Agent ID' : 'UID'}: ${targetType === 'agent' ? recipient.username || 'N/A' : recipient.uid || 'N/A'}\nCurrent Balance: ${recipient.balance ?? 0}`,
   [
     {
       text: 'Cancel',
@@ -110,11 +116,9 @@ Alert.alert(
         setLoading(true);
 
         try {
-          const updated = await api.adminAdjust(
-            internalId,
-            coins,
-            reason.trim() || 'Admin Bonus'
-          );
+          const updated = targetType === 'agent'
+            ? await api.adminFundAgent(internalId, coins, reason.trim() || 'Master Admin transfer')
+            : await api.adminAdjust(internalId, coins, reason.trim() || 'Admin Bonus');
 
           Alert.alert(
             'Coins Sent Successfully',
@@ -124,6 +128,7 @@ Alert.alert(
           setSearch('');
           setUsers([]);
           setSelectedUser(null);
+          setSelectedAgent(null);
           setAmount('');
           setReason('Admin Bonus');
         } catch (error: any) {
@@ -192,29 +197,30 @@ color="#FFFFFF"
           Admin Coin Transfer
         </Text>
         <Text style={styles.infoText}>
-          User search karein, sahi user select karein aur coins bhejein.
+          User ko UID, username, email, phone ya name se search karein; recipient verify karke coins bhejein.
         </Text>
       </View>
     </View>
 
     <View style={styles.card}>
-      <Text style={styles.label}>Search User</Text>
+      <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>{(['user', 'agent'] as const).map(type => <Pressable key={type} onPress={() => { setTargetType(type); setSearch(''); setUsers([]); setSelectedUser(null); setSelectedAgent(null); }} style={{ flex: 1, padding: 11, borderRadius: 10, backgroundColor: targetType === type ? '#5269E8' : '#EEF2F8' }}><Text style={{ textAlign: 'center', fontWeight: '900', color: targetType === type ? '#FFFFFF' : '#475569' }}>{type === 'user' ? 'User UID' : 'Agent Username'}</Text></Pressable>)}</View>
+      <Text style={styles.label}>{targetType === 'user' ? 'Search User' : 'Search Agent Username'}</Text>
 
       <TextInput
         value={search}
         onChangeText={setSearch}
-        placeholder="UID / phone / name / internal ID"
+        placeholder={targetType === 'user' ? 'UID / username / email / phone / name / internal ID' : 'Agent username'}
         placeholderTextColor="#8992A6"
         autoCapitalize="none"
         autoCorrect={false}
         style={styles.input}
         editable={!searching && !loading}
-        onSubmitEditing={searchUsers}
+        onSubmitEditing={targetType === 'user' ? searchUsers : searchAgents}
         returnKeyType="search"
       />
 
       <Pressable
-        onPress={searchUsers}
+        onPress={targetType === 'user' ? searchUsers : searchAgents}
         disabled={searching || loading}
         style={[
           styles.searchButton,
@@ -231,7 +237,7 @@ color="#FFFFFF"
               color="#FFFFFF"
             />
             <Text style={styles.buttonText}>
-              Search User
+              {targetType === 'user' ? 'Search User' : 'Search Agent'}
             </Text>
           </>
         )}
@@ -240,22 +246,22 @@ color="#FFFFFF"
       {users.map((user, index) => (
         <Pressable
           key={String(user.id || user.uid || index)}
-          onPress={() => setSelectedUser(user)}
+          onPress={() => targetType === 'agent' ? setSelectedAgent(user) : setSelectedUser(user)}
           style={[
             styles.userRow,
-            selectedUser?.id === user.id &&
+            (targetType === 'agent' ? selectedAgent?.id : selectedUser?.id) === user.id &&
               styles.selectedUser,
           ]}
         >
           <Ionicons
             name={
-              selectedUser?.id === user.id
+              (targetType === 'agent' ? selectedAgent?.id : selectedUser?.id) === user.id
                 ? 'radio-button-on'
                 : 'person-circle'
             }
             size={28}
             color={
-              selectedUser?.id === user.id
+              (targetType === 'agent' ? selectedAgent?.id : selectedUser?.id) === user.id
                 ? '#2ECA7F'
                 : '#64748B'
             }
@@ -263,10 +269,10 @@ color="#FFFFFF"
 
           <View style={{ flex: 1 }}>
             <Text style={styles.userName}>
-              {user.name || 'Unnamed User'}
+              {targetType === 'agent' ? (user.name || user.username || 'Agent') : (user.name || 'Unnamed User')}
             </Text>
             <Text style={styles.userMeta}>
-              UID: {user.uid || 'N/A'}
+              {targetType === 'agent' ? `Username: @${user.username || 'N/A'}` : `UID: ${user.uid || 'N/A'}`}
             </Text>
             <Text style={styles.userMeta}>
               Internal ID: {user.id || 'N/A'}
@@ -276,7 +282,7 @@ color="#FFFFFF"
             </Text>
           </View>
 
-          {selectedUser?.id === user.id && (
+          {(targetType === 'agent' ? selectedAgent?.id : selectedUser?.id) === user.id && (
             <Ionicons
               name="checkmark-circle"
               size={23}
@@ -286,19 +292,19 @@ color="#FFFFFF"
         </Pressable>
       ))}
 
-      {selectedUser && (
+      {(targetType === 'agent' ? selectedAgent : selectedUser) && (
         <View style={styles.selectedBox}>
           <Text style={styles.selectedTitle}>
-            Selected User
+            Selected {targetType === 'agent' ? 'Agent' : 'User'}
           </Text>
           <Text style={styles.selectedText}>
-            {selectedUser.name || 'Unnamed User'}
+            {targetType === 'agent' ? (selectedAgent.name || selectedAgent.username) : (selectedUser.name || 'Unnamed User')}
           </Text>
           <Text style={styles.selectedText}>
-            UID: {selectedUser.uid || 'N/A'}
+            {targetType === 'agent' ? `Username: @${selectedAgent.username || 'N/A'}` : `UID: ${selectedUser.uid || 'N/A'}`}
           </Text>
           <Text style={styles.selectedText}>
-            Current Balance: {selectedUser.balance ?? 0}
+            Current Balance: {(targetType === 'agent' ? selectedAgent : selectedUser).balance ?? 0}
           </Text>
         </View>
       )}

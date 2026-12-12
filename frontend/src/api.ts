@@ -4,14 +4,17 @@ const BASE = process.env.EXPO_PUBLIC_BACKEND_URL || '';
 console.log("🔥🔥 BACKEND URL USED BY APP:", BASE);
 const KEY_TOKEN = 'villan.token';
 const KEY_ADMIN_TOKEN = 'villan.admin_token';
+const KEY_AGENT_TOKEN = 'villan.agent_token';
 
 export async function getToken() { return AsyncStorage.getItem(KEY_TOKEN); }
 export async function setToken(v: string | null) { if (v) return AsyncStorage.setItem(KEY_TOKEN, v); return AsyncStorage.removeItem(KEY_TOKEN); }
 export async function getAdminToken() { return AsyncStorage.getItem(KEY_ADMIN_TOKEN); }
 export async function setAdminToken(v: string | null) { if (v) return AsyncStorage.setItem(KEY_ADMIN_TOKEN, v); return AsyncStorage.removeItem(KEY_ADMIN_TOKEN); }
+export async function getAgentToken() { return AsyncStorage.getItem(KEY_AGENT_TOKEN); }
+export async function setAgentToken(v: string | null) { if (v) return AsyncStorage.setItem(KEY_AGENT_TOKEN, v); return AsyncStorage.removeItem(KEY_AGENT_TOKEN); }
 
-async function request(path: string, opts: RequestInit = {}, adminAuth = false) {
-  const token = adminAuth ? await getAdminToken() : await getToken();
+async function request(path: string, opts: RequestInit = {}, auth: boolean | 'agent' = false) {
+  const token = auth === true ? await getAdminToken() : auth === 'agent' ? await getAgentToken() : await getToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(opts.headers as Record<string, string> || {}),
@@ -114,4 +117,17 @@ export const api = {
     request('/admin/broadcast', { method: 'POST', body: JSON.stringify({ title, body }) }, true),
   adminReports: () => request('/admin/reports', {}, true),
   adminTickets: () => request('/admin/tickets', {}, true),
+  // Agent management (Master Admin)
+  adminAgents: () => request('/admin/agents', {}, true),
+  adminCreateAgent: (payload: { username: string; password: string; name: string }) => request('/admin/agents', { method: 'POST', body: JSON.stringify(payload) }, true),
+  adminSetAgentStatus: (agentId: string, active: boolean) => request(`/admin/agents/${agentId}/status`, { method: 'PATCH', body: JSON.stringify({ active }) }, true),
+  adminFundAgent: (agentId: string, amount: number, reason: string) => request(`/admin/agents/${agentId}/wallet/send`, { method: 'POST', body: JSON.stringify({ amount, reason }) }, true),
+  adminAgentDetails: (agentId: string) => request(`/admin/agents/${agentId}/details`, {}, true),
+  // Agent portal
+  agentLogin: (username: string, password: string) => request('/agent/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  agentDashboard: () => request('/agent/dashboard', {}, 'agent'),
+  agentUsers: (q?: string) => request(`/agent/users${q ? `?q=${encodeURIComponent(q)}` : ''}`, {}, 'agent'),
+  agentUserDetails: (uid: string) => request(`/agent/users/${encodeURIComponent(uid)}/details`, {}, 'agent'),
+  agentSendCoins: (uid: string, amount: number, reason: string) => request(`/agent/users/${encodeURIComponent(uid)}/send-coins`, { method: 'POST', body: JSON.stringify({ amount, reason }) }, 'agent'),
+  agentWalletHistory: () => request('/agent/wallet/history', {}, 'agent'),
 };
